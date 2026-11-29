@@ -15,6 +15,10 @@ project "bnet"
 		path.join(BNET_DIR, "3rdparty/mbedtls/library/**.c"),
 	}
 
+	defines {
+		"MBEDTLS_USER_CONFIG_FILE=\"" .. path.join(BNET_DIR, "src/tls-mbedtls-config.h") .. "\"",
+	}
+
 	using_bx()
 
 	configuration { "not vs*" }
