@@ -1,7 +1,12 @@
 [bnet](https://github.com/bkaradzic/bnet) - Message oriented networking library
 ===============================================================================
 
-Message oriented networking library using TCP transport.
+Message oriented networking library.
+
+ - TCP connections with messages or raw data, optionally over TLS (SChannel on Windows, mbedtls
+   elsewhere), with self-signed identities and mutual TLS.
+ - Local (IPC) connections.
+ - UDP datagrams, with broadcast and multicast groups.
 
 [![GitHub Actions](https://github.com/bkaradzic/bnet/actions/workflows/main.yml/badge.svg)](https://github.com/bkaradzic/bnet/actions)
 [![License](https://img.shields.io/badge/license-BSD--2%20clause-blue.svg)](https://bkaradzic.github.io/bgfx/license.html)

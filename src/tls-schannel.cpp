@@ -199,6 +199,8 @@ namespace bnet
 		wchar_t            m_keyName[64];
 		int32_t            m_refCount;
 		bool               m_server;
+		bool               m_peerCert;
+		bool               m_crypt;
 	};
 
 	struct TlsConnection
@@ -341,6 +343,56 @@ namespace bnet
 		_out[pos] = L'\0';
 	}
 
+	static constexpr uint32_t kTlsEcP256Size = 32;
+
+	static bool tlsEcBlob(uint8_t* _outBlob, DWORD& _outSize, const uint8_t* _der, DWORD _derSize)
+	{
+		CRYPT_ECC_PRIVATE_KEY_INFO* ecc = NULL;
+		DWORD eccSize = 0;
+
+		if (!s_crypt.CryptDecodeObjectEx(X509_ASN_ENCODING|PKCS_7_ASN_ENCODING
+			, X509_ECC_PRIVATE_KEY
+			, _der
+			, _derSize
+			, CRYPT_DECODE_ALLOC_FLAG
+			, NULL
+			, &ecc
+			, &eccSize
+			) )
+		{
+			return false;
+		}
+
+		const bool p256 = true
+			&& (NULL == ecc->szCurveOid || 0 == bx::strCmp(ecc->szCurveOid, szOID_ECC_CURVE_P256) )
+			&& kTlsEcP256Size >= ecc->PrivateKey.cbData
+			&& 1 + 2*kTlsEcP256Size == ecc->PublicKey.cbData
+			&& 0x04 == ecc->PublicKey.pbData[0]
+			;
+
+		if (p256)
+		{
+			BCRYPT_ECCKEY_BLOB header;
+			header.dwMagic = BCRYPT_ECDSA_PRIVATE_P256_MAGIC;
+			header.cbKey   = kTlsEcP256Size;
+
+			uint8_t* ptr = _outBlob;
+			bx::memCopy(ptr, &header, sizeof(header) );
+			ptr += sizeof(header);
+			bx::memCopy(ptr, ecc->PublicKey.pbData + 1, 2*kTlsEcP256Size);
+			ptr += 2*kTlsEcP256Size;
+
+			const uint32_t pad = kTlsEcP256Size - ecc->PrivateKey.cbData;
+			bx::memSet(ptr, 0, pad);
+			bx::memCopy(ptr + pad, ecc->PrivateKey.pbData, ecc->PrivateKey.cbData);
+
+			_outSize = DWORD(sizeof(header) + 3*kTlsEcP256Size);
+		}
+
+		LocalFree(ecc);
+		return p256;
+	}
+
 	static bool tlsImportKey(TlsContext* _ctx, const char* _keyPem)
 	{
 		DWORD derSize = 0;
@@ -352,12 +404,14 @@ namespace bnet
 			return false;
 		}
 
-		const uint8_t* rsaDer     = der;
-		DWORD          rsaDerSize = derSize;
+		const uint8_t* keyDer     = der;
+		DWORD          keyDerSize = derSize;
+		bool           ec         = !bx::strFind(bx::StringView(_keyPem), "-----BEGIN EC PRIVATE KEY").isEmpty();
 
 		CRYPT_PRIVATE_KEY_INFO* pki = NULL;
 
-		if (bx::strFind(bx::StringView(_keyPem), "-----BEGIN RSA PRIVATE KEY").isEmpty() )
+		if (!ec
+		&&  bx::strFind(bx::StringView(_keyPem), "-----BEGIN RSA PRIVATE KEY").isEmpty() )
 		{
 			// PKCS#8 wrapped key, unwrap it first.
 			DWORD pkiSize = 0;
@@ -371,26 +425,39 @@ namespace bnet
 				, &pkiSize
 				) )
 			{
-				BX_TRACE("SChannel: unsupported private key format (RSA PKCS#1/PKCS#8 only).");
+				BX_TRACE("SChannel: unsupported private key format (RSA, P-256 EC; PKCS#1, SEC1, PKCS#8).");
 				bx::freePtr(der);
 				return false;
 			}
 
-			rsaDer     = pki->PrivateKey.pbData;
-			rsaDerSize = pki->PrivateKey.cbData;
+			keyDer     = pki->PrivateKey.pbData;
+			keyDerSize = pki->PrivateKey.cbData;
+			ec         = NULL != pki->Algorithm.pszObjId && 0 == bx::strCmp(pki->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY);
 		}
 
-		void* blob     = NULL;
-		DWORD blobSize = 0;
-		BOOL  decoded  = s_crypt.CryptDecodeObjectEx(X509_ASN_ENCODING|PKCS_7_ASN_ENCODING
-			, CNG_RSA_PRIVATE_KEY_BLOB
-			, rsaDer
-			, rsaDerSize
-			, CRYPT_DECODE_ALLOC_FLAG
-			, NULL
-			, &blob
-			, &blobSize
-			);
+		uint8_t  ecBlob[sizeof(BCRYPT_ECCKEY_BLOB) + 3*kTlsEcP256Size];
+		void*    blob     = NULL;
+		DWORD    blobSize = 0;
+		LPCWSTR  blobType = ec ? BCRYPT_ECCPRIVATE_BLOB : BCRYPT_RSAPRIVATE_BLOB;
+		bool     decoded  = false;
+
+		if (ec)
+		{
+			decoded = tlsEcBlob(ecBlob, blobSize, keyDer, keyDerSize);
+			blob    = ecBlob;
+		}
+		else
+		{
+			decoded = FALSE != s_crypt.CryptDecodeObjectEx(X509_ASN_ENCODING|PKCS_7_ASN_ENCODING
+				, CNG_RSA_PRIVATE_KEY_BLOB
+				, keyDer
+				, keyDerSize
+				, CRYPT_DECODE_ALLOC_FLAG
+				, NULL
+				, &blob
+				, &blobSize
+				);
+		}
 
 		if (NULL != pki)
 		{
@@ -401,7 +468,7 @@ namespace bnet
 
 		if (!decoded)
 		{
-			BX_TRACE("SChannel: failed to decode RSA private key.");
+			BX_TRACE("SChannel: failed to decode %s private key.", ec ? "P-256 EC" : "RSA");
 			return false;
 		}
 
@@ -422,7 +489,7 @@ namespace bnet
 
 			status = s_crypt.NCryptImportKey(_ctx->m_prov
 				, 0
-				, BCRYPT_RSAPRIVATE_BLOB
+				, blobType
 				, &desc
 				, &_ctx->m_key
 				, (PBYTE)blob
@@ -431,7 +498,12 @@ namespace bnet
 				);
 		}
 
-		LocalFree(blob);
+		if (!ec)
+		{
+			LocalFree(blob);
+		}
+
+		bx::memSet(ecBlob, 0, sizeof(ecBlob) );
 
 		if (ERROR_SUCCESS != status)
 		{
@@ -486,11 +558,11 @@ namespace bnet
 			_ctx->m_prov = 0;
 		}
 
-		const bool server = _ctx->m_server;
+		const bool crypt = _ctx->m_crypt;
 
 		bx::deletePtr(_ctx);
 
-		if (server)
+		if (crypt)
 		{
 			cryptShutdown();
 		}
@@ -498,81 +570,8 @@ namespace bnet
 		sspiShutdown();
 	}
 
-	TlsContext* tlsContextCreate()
+	static bool tlsLoadIdentity(TlsContext* _ctx, const char* _cert, const char* _key)
 	{
-		if (!sspiInit() )
-		{
-			return NULL;
-		}
-
-		SCHANNEL_CRED cred;
-		bx::memSet(&cred, 0, sizeof(cred) );
-		cred.dwVersion = SCHANNEL_CRED_VERSION;
-		cred.dwFlags   = 0
-			| SCH_CRED_MANUAL_CRED_VALIDATION
-			| SCH_CRED_NO_DEFAULT_CREDS
-			| SCH_USE_STRONG_CRYPTO
-			;
-
-		TlsContext* ctx = BX_NEW_PTR(g_allocatorBlk, TlsContext);
-		SecInvalidateHandle(&ctx->m_cred);
-		ctx->m_cert     = NULL;
-		ctx->m_prov     = 0;
-		ctx->m_key      = 0;
-		ctx->m_refCount = 1;
-		ctx->m_server   = false;
-
-		TimeStamp expiry;
-		SECURITY_STATUS status = s_sspi->AcquireCredentialsHandleA(
-			  NULL
-			, const_cast<SEC_CHAR*>(UNISP_NAME_A)
-			, SECPKG_CRED_OUTBOUND
-			, NULL
-			, &cred
-			, NULL
-			, NULL
-			, &ctx->m_cred
-			, &expiry
-			);
-
-		if (SEC_E_OK != status)
-		{
-			BX_TRACE("SChannel: AcquireCredentialsHandle failed 0x%08x.", status);
-			SecInvalidateHandle(&ctx->m_cred);
-			tlsContextFree(ctx);
-			return NULL;
-		}
-
-		return ctx;
-	}
-
-	TlsContext* tlsServerContextCreate(const char* _cert, const char* _key)
-	{
-		if (NULL == _cert
-		||  NULL == _key)
-		{
-			return NULL;
-		}
-
-		if (!sspiInit() )
-		{
-			return NULL;
-		}
-
-		if (!cryptInit() )
-		{
-			sspiShutdown();
-			return NULL;
-		}
-
-		TlsContext* ctx = BX_NEW_PTR(g_allocatorBlk, TlsContext);
-		SecInvalidateHandle(&ctx->m_cred);
-		ctx->m_cert     = NULL;
-		ctx->m_prov     = 0;
-		ctx->m_key      = 0;
-		ctx->m_refCount = 1;
-		ctx->m_server   = true;
-
 		char* certPem = tlsLoadPem(_cert);
 		char* keyPem  = NULL == certPem ? NULL : tlsLoadPem(_key);
 
@@ -587,10 +586,10 @@ namespace bnet
 
 			if (ok)
 			{
-				ctx->m_cert = s_crypt.CertCreateCertificateContext(X509_ASN_ENCODING|PKCS_7_ASN_ENCODING, certDer, certDerSize);
+				_ctx->m_cert = s_crypt.CertCreateCertificateContext(X509_ASN_ENCODING|PKCS_7_ASN_ENCODING, certDer, certDerSize);
 				bx::freePtr(certDer);
 
-				ok = NULL != ctx->m_cert;
+				ok = NULL != _ctx->m_cert;
 
 				if (!ok)
 				{
@@ -605,7 +604,7 @@ namespace bnet
 
 		if (ok)
 		{
-			ok = tlsImportKey(ctx, keyPem);
+			ok = tlsImportKey(_ctx, keyPem);
 		}
 
 		if (NULL != certPem)
@@ -618,20 +617,52 @@ namespace bnet
 			bx::freePtr(keyPem);
 		}
 
+		return ok;
+	}
+
+	static TlsContext* tlsContextCreate(bool _server, const char* _cert, const char* _key, bool _peerCert)
+	{
+		if (!sspiInit() )
+		{
+			return NULL;
+		}
+
+		TlsContext* ctx = BX_NEW_PTR(g_allocatorBlk, TlsContext);
+		SecInvalidateHandle(&ctx->m_cred);
+		ctx->m_cert     = NULL;
+		ctx->m_prov     = 0;
+		ctx->m_key      = 0;
+		ctx->m_refCount = 1;
+		ctx->m_server   = _server;
+		ctx->m_peerCert = _peerCert;
+		ctx->m_crypt    = cryptInit();
+
+		bool ok = ctx->m_crypt;
+
+		if (ok
+		&&  NULL != _cert)
+		{
+			ok = tlsLoadIdentity(ctx, _cert, _key);
+		}
+
 		if (ok)
 		{
 			SCHANNEL_CRED cred;
 			bx::memSet(&cred, 0, sizeof(cred) );
 			cred.dwVersion = SCHANNEL_CRED_VERSION;
-			cred.cCreds    = 1;
-			cred.paCred    = &ctx->m_cert;
-			cred.dwFlags   = SCH_USE_STRONG_CRYPTO;
+			cred.cCreds    = NULL != ctx->m_cert ? 1 : 0;
+			cred.paCred    = NULL != ctx->m_cert ? &ctx->m_cert : NULL;
+			cred.dwFlags   = 0
+				| SCH_USE_STRONG_CRYPTO
+				| (_server ? 0 : SCH_CRED_MANUAL_CRED_VALIDATION)
+				| (_server ? 0 : SCH_CRED_NO_DEFAULT_CREDS)
+				;
 
 			TimeStamp expiry;
 			SECURITY_STATUS status = s_sspi->AcquireCredentialsHandleA(
 				  NULL
 				, const_cast<SEC_CHAR*>(UNISP_NAME_A)
-				, SECPKG_CRED_INBOUND
+				, _server ? SECPKG_CRED_INBOUND : SECPKG_CRED_OUTBOUND
 				, NULL
 				, &cred
 				, NULL
@@ -642,7 +673,7 @@ namespace bnet
 
 			if (SEC_E_OK != status)
 			{
-				BX_TRACE("SChannel: AcquireCredentialsHandle (inbound) failed 0x%08x.", status);
+				BX_TRACE("SChannel: AcquireCredentialsHandle (%s) failed 0x%08x.", _server ? "inbound" : "outbound", status);
 				SecInvalidateHandle(&ctx->m_cred);
 				ok = false;
 			}
@@ -655,6 +686,27 @@ namespace bnet
 		}
 
 		return ctx;
+	}
+
+	TlsContext* tlsContextCreate(const char* _cert, const char* _key)
+	{
+		if ( (NULL == _cert) != (NULL == _key) )
+		{
+			return NULL;
+		}
+
+		return tlsContextCreate(false, _cert, _key, false);
+	}
+
+	TlsContext* tlsServerContextCreate(const char* _cert, const char* _key, bool _peerCert)
+	{
+		if (NULL == _cert
+		||  NULL == _key)
+		{
+			return NULL;
+		}
+
+		return tlsContextCreate(true, _cert, _key, _peerCert);
 	}
 
 	TlsContext* tlsContextAddRef(TlsContext* _ctx)
@@ -810,9 +862,12 @@ namespace bnet
 			}
 		}
 
+		bool again = false;
+
 		for (;;)
 		{
-			const bool needRead = 0 == _tls->m_inLen || _tls->m_incomplete;
+			const bool needRead = !again && (0 == _tls->m_inLen || _tls->m_incomplete);
+			again = false;
 			if (needRead)
 			{
 				if (_tls->m_inLen >= _tls->m_inCap)
@@ -871,7 +926,7 @@ namespace bnet
 					  _tls->m_cred
 					, _tls->m_ctxtValid ? &_tls->m_ctxt : NULL
 					, &inDesc
-					, kAscReq
+					, kAscReq | (_tls->m_ctx->m_peerCert ? ASC_REQ_MUTUAL_AUTH : 0)
 					, 0
 					, &_tls->m_ctxt
 					, &outDesc
@@ -922,6 +977,12 @@ namespace bnet
 				continue;
 			}
 
+			if (SEC_I_INCOMPLETE_CREDENTIALS == status)
+			{
+				again = true;
+				continue;
+			}
+
 			if (SECBUFFER_EXTRA == inBuf[1].BufferType)
 			{
 				uint32_t extra = inBuf[1].cbBuffer;
@@ -952,6 +1013,28 @@ namespace bnet
 			_tls->m_state = TlsConnection::Failed;
 			return -1;
 		}
+	}
+
+	bool tlsPeerCertHash(TlsConnection* _tls, uint8_t* _outHash)
+	{
+		if (TlsConnection::Established != _tls->m_state
+		||  !_tls->m_ctx->m_crypt)
+		{
+			return false;
+		}
+
+		PCCERT_CONTEXT cert = NULL;
+		const SECURITY_STATUS status = s_sspi->QueryContextAttributesA(&_tls->m_ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
+
+		if (SEC_E_OK != status
+		||  NULL == cert)
+		{
+			return false;
+		}
+
+		tlsHashDer(cert->pbCertEncoded, cert->cbCertEncoded, _outHash);
+		s_crypt.CertFreeCertificateContext(cert);
+		return true;
 	}
 
 	static int tlsServeDecrypted(TlsConnection* _tls, char* _data, int _len)

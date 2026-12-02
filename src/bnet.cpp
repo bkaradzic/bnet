@@ -72,6 +72,112 @@ namespace bnet
 #endif // BX_PLATFORM_
 	}
 
+	static constexpr uint32_t kMaxInterfaces       = 32;
+	static constexpr uint32_t kMulticastJoinSeconds = 5;
+
+	struct Interface
+	{
+		uint32_t ip;
+		bool     loopback;
+	};
+
+	static uint32_t interfacesGet(SOCKET _socket, Interface* _outInterfaces, uint32_t _max)
+	{
+		uint32_t num = 0;
+
+#if BX_PLATFORM_WINDOWS
+		INTERFACE_INFO info[kMaxInterfaces];
+		DWORD bytes = 0;
+
+		if (SOCKET_ERROR == ::WSAIoctl(_socket, SIO_GET_INTERFACE_LIST, NULL, 0, info, sizeof(info), &bytes, NULL, NULL) )
+		{
+			return 0;
+		}
+
+		for (uint32_t ii = 0, count = bytes / sizeof(INTERFACE_INFO); ii < count && num < _max; ++ii)
+		{
+			const ULONG flags = info[ii].iiFlags;
+
+			if (0 != (flags & IFF_UP)
+			&&  0 != (flags & (IFF_MULTICAST | IFF_LOOPBACK) ) )
+			{
+				_outInterfaces[num].ip       = ntohl(info[ii].iiAddress.AddressIn.sin_addr.s_addr);
+				_outInterfaces[num].loopback = 0 != (flags & IFF_LOOPBACK);
+				++num;
+			}
+		}
+#elif  BX_PLATFORM_LINUX \
+	|| BX_PLATFORM_ANDROID \
+	|| BX_PLATFORM_OSX \
+	|| BX_PLATFORM_IOS
+		BX_UNUSED(_socket);
+
+		ifaddrs* addrs = NULL;
+
+		if (0 != ::getifaddrs(&addrs) )
+		{
+			return 0;
+		}
+
+		for (const ifaddrs* it = addrs; NULL != it && num < _max; it = it->ifa_next)
+		{
+			if (NULL != it->ifa_addr
+			&&  AF_INET == it->ifa_addr->sa_family
+			&&  0 != (it->ifa_flags & IFF_UP)
+			&&  0 != (it->ifa_flags & (IFF_MULTICAST | IFF_LOOPBACK) ) )
+			{
+				_outInterfaces[num].ip       = ntohl( ( (const sockaddr_in*)it->ifa_addr)->sin_addr.s_addr);
+				_outInterfaces[num].loopback = 0 != (it->ifa_flags & IFF_LOOPBACK);
+				++num;
+			}
+		}
+
+		::freeifaddrs(addrs);
+#else
+		BX_UNUSED(_socket, _outInterfaces, _max);
+#endif // BX_PLATFORM_*
+
+		return num;
+	}
+
+	static bool multicastJoin(SOCKET _socket, uint32_t _group, uint32_t _ip)
+	{
+		ip_mreq mreq;
+		mreq.imr_multiaddr.s_addr = htonl(_group);
+		mreq.imr_interface.s_addr = htonl(_ip);
+
+		if (SOCKET_ERROR != ::setsockopt(_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq) ) )
+		{
+			return true;
+		}
+
+#if BX_PLATFORM_WINDOWS
+		return WSAEADDRINUSE == getLastError();
+#else
+		return EADDRINUSE == getLastError();
+#endif // BX_PLATFORM_WINDOWS
+	}
+
+	static bool multicastJoinAll(SOCKET _socket, uint32_t _group)
+	{
+		Interface interfaces[kMaxInterfaces];
+		const uint32_t num = interfacesGet(_socket, interfaces, kMaxInterfaces);
+
+		if (0 == num)
+		{
+			return multicastJoin(_socket, _group, INADDR_ANY);
+		}
+
+		bool joined = false;
+
+		for (uint32_t ii = 0; ii < num; ++ii)
+		{
+			joined |= multicastJoin(_socket, _group, interfaces[ii].ip);
+		}
+
+		return joined;
+	}
+
 	static void setSockOpts(SOCKET _socket, bool _tcp = true)
 	{
 		int result;
@@ -188,7 +294,7 @@ namespace bnet
 	public:
 		Connection()
 			: m_socket(INVALID_SOCKET)
-			, m_handle(invalidHandle)
+			, m_handle(kInvalidHandle)
 			, m_incomingBuffer( (uint8_t*)bx::allocPtr(g_allocatorBlk, BNET_CONFIG_MAX_INCOMING_BUFFER_SIZE) )
 			, m_incoming(BNET_CONFIG_MAX_INCOMING_BUFFER_SIZE)
 			, m_recv(m_incoming, (char*)m_incomingBuffer)
@@ -201,6 +307,7 @@ namespace bnet
 			, m_tcpHandshake(true)
 			, m_tlsHandshake(false)
 			, m_lost(false)
+			, m_hasPeerHash(false)
 		{
 		}
 
@@ -208,6 +315,23 @@ namespace bnet
 		{
 			disconnect();
 			bx::freePtr(m_incomingBuffer);
+		}
+
+		void connectFailed(Handle _handle, bool _raw)
+		{
+			init(_handle, _raw);
+			ctxPush(m_handle, MessageId::ConnectFailed);
+		}
+
+		bool getPeerCertHash(uint8_t* _outHash) const
+		{
+			if (!m_hasPeerHash)
+			{
+				return false;
+			}
+
+			bx::memCopy(_outHash, m_peerHash, kCertHashSize);
+			return true;
 		}
 
 		void connect(Handle _handle, uint32_t _ip, uint16_t _port, bool _raw, TlsContext* _tlsCtx, const char* _hostname)
@@ -443,6 +567,7 @@ namespace bnet
 			m_len = -1;
 			m_raw = _raw;
 			m_lost = false;
+			m_hasPeerHash = false;
 		}
 
 		void read(bx::WriteRingBuffer& _out, uint32_t _len)
@@ -474,7 +599,7 @@ namespace bnet
 		{
 			if (m_raw)
 			{
-				uint16_t available = uint16_t(bx::min<uint32_t>(m_incoming.getNumUsed(), maxMessageSize-1) );
+				uint16_t available = uint16_t(bx::min<uint32_t>(m_incoming.getNumUsed(), kMaxMessageSize-1) );
 
 				if (0 < available)
 				{
@@ -486,7 +611,7 @@ namespace bnet
 			}
 			else
 			{
-				uint32_t available = bx::min<uint32_t>(m_incoming.getNumUsed(), maxMessageSize);
+				uint32_t available = bx::min<uint32_t>(m_incoming.getNumUsed(), kMaxMessageSize);
 
 				while (0 < available)
 				{
@@ -530,7 +655,7 @@ namespace bnet
 						}
 					}
 
-					available = bx::min<uint32_t>(m_incoming.getNumUsed(), maxMessageSize);
+					available = bx::min<uint32_t>(m_incoming.getNumUsed(), kMaxMessageSize);
 				}
 			}
 		}
@@ -705,6 +830,7 @@ namespace bnet
 				if (1 == result)
 				{
 					m_tlsHandshake = false;
+					m_hasPeerHash  = tlsPeerCertHash(m_tls, m_peerHash);
 
 					if (NULL != m_incomingMsg)
 					{
@@ -817,6 +943,8 @@ namespace bnet
 		bool m_tcpHandshake;
 		bool m_tlsHandshake;
 		bool m_lost;
+		bool m_hasPeerHash;
+		uint8_t m_peerHash[kCertHashSize];
 	};
 
 	typedef FreeList<Connection> Connections;
@@ -826,11 +954,12 @@ namespace bnet
 	public:
 		ListenSocket()
 			: m_socket(INVALID_SOCKET)
-			, m_handle(invalidHandle)
+			, m_handle(kInvalidHandle)
 			, m_tlsCtx(NULL)
 			, m_raw(false)
 			, m_secure(false)
 			, m_local(false)
+			, m_datagram(false)
 		{
 			m_path[0] = '\0';
 		}
@@ -853,8 +982,9 @@ namespace bnet
 				}
 			}
 
-			m_local   = false;
-			m_path[0] = '\0';
+			m_local    = false;
+			m_datagram = false;
+			m_path[0]  = '\0';
 
 			if (NULL != m_tlsCtx)
 			{
@@ -865,7 +995,7 @@ namespace bnet
 			m_secure = false;
 		}
 
-		void listen(Handle _handle, uint32_t _ip, uint16_t _port, bool _raw, const char* _cert, const char* _key)
+		void listen(Handle _handle, uint32_t _ip, uint16_t _port, bool _raw, const char* _cert, const char* _key, bool _peerCert)
 		{
 			m_handle = _handle;
 			m_raw    = _raw;
@@ -883,7 +1013,7 @@ namespace bnet
 					return;
 				}
 
-				m_tlsCtx = tlsServerContextCreate(_cert, _key);
+				m_tlsCtx = tlsServerContextCreate(_cert, _key, _peerCert);
 
 				if (NULL == m_tlsCtx)
 				{
@@ -894,6 +1024,7 @@ namespace bnet
 
 				m_secure = true;
 #else
+				BX_UNUSED(_peerCert);
 				BX_TRACE("Secure listen is not supported, TLS is disabled.");
 				ctxPush(m_handle, MessageId::ListenFailed);
 				return;
@@ -927,6 +1058,209 @@ namespace bnet
 			}
 
 			setNonBlock(m_socket);
+		}
+
+		void listenDatagram(Handle _handle, uint32_t _ip, uint16_t _port, uint32_t _group)
+		{
+			m_handle   = _handle;
+			m_raw      = true;
+			m_secure   = false;
+			m_datagram = true;
+
+			m_socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+
+			if (INVALID_SOCKET == m_socket)
+			{
+				BX_TRACE("Create datagram socket failed.");
+				ctxPush(m_handle, MessageId::ListenFailed);
+				return;
+			}
+
+			setSockOpts(m_socket, false);
+
+#if BX_PLATFORM_WINDOWS
+			BOOL connReset = FALSE;
+			DWORD bytes = 0;
+			::WSAIoctl(m_socket, SIO_UDP_CONNRESET, &connReset, sizeof(connReset), NULL, 0, &bytes, NULL, NULL);
+#endif // BX_PLATFORM_WINDOWS
+
+			if (0 != _group)
+			{
+				const int reuse = 1;
+				int result = ::setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse) );
+#if defined(SO_REUSEPORT)
+				result = ::setsockopt(m_socket, SOL_SOCKET, SO_REUSEPORT, (const char*)&reuse, sizeof(reuse) );
+#endif // defined(SO_REUSEPORT)
+				BX_UNUSED(result);
+			}
+
+			m_addr.sin_family      = AF_INET;
+			m_addr.sin_addr.s_addr = htonl(0 != _group ? INADDR_ANY : _ip);
+			m_addr.sin_port        = htons(_port);
+
+			if (SOCKET_ERROR == ::bind(m_socket, (sockaddr*)&m_addr, sizeof(m_addr) ) )
+			{
+				::closesocket(m_socket);
+				m_socket = INVALID_SOCKET;
+
+				BX_TRACE("Bind datagram socket failed.");
+				ctxPush(m_handle, MessageId::ListenFailed);
+				return;
+			}
+
+			m_group     = _group;
+			m_interface = _ip;
+			m_joinAt    = bx::getHPCounter() + bx::getHPFrequency()*kMulticastJoinSeconds;
+
+			if (0 != _group)
+			{
+				const bool joined = 0 != _ip
+					? multicastJoin(m_socket, _group, _ip)
+					: multicastJoinAll(m_socket, _group)
+					;
+
+				if (!joined)
+				{
+					::closesocket(m_socket);
+					m_socket = INVALID_SOCKET;
+
+					BX_TRACE("Join multicast group failed.");
+					ctxPush(m_handle, MessageId::ListenFailed);
+					return;
+				}
+
+#if BX_PLATFORM_OSX || BX_PLATFORM_IOS
+				using MulticastOpt = u_char;
+#else
+				using MulticastOpt = int;
+#endif // BX_PLATFORM_OSX || BX_PLATFORM_IOS
+
+				const MulticastOpt ttl  = 1;
+				const MulticastOpt loop = 1;
+				int result = ::setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_TTL,  (const char*)&ttl,  sizeof(ttl) );
+				result = ::setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop) );
+
+				if (0 != _ip)
+				{
+					in_addr iface;
+					iface.s_addr = htonl(_ip);
+					result = ::setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&iface, sizeof(iface) );
+				}
+
+				BX_UNUSED(result);
+			}
+
+			setNonBlock(m_socket);
+		}
+
+		bool sendDatagram(uint32_t _ip, uint16_t _port, const void* _data, uint16_t _size)
+		{
+			if (!m_datagram
+			||  INVALID_SOCKET == m_socket
+			||  kMaxDatagramSize < _size)
+			{
+				return false;
+			}
+
+			sockaddr_in addr;
+			bx::memSet(&addr, 0, sizeof(addr) );
+			addr.sin_family      = AF_INET;
+			addr.sin_addr.s_addr = htonl(_ip);
+			addr.sin_port        = htons(_port);
+
+			constexpr uint32_t kMulticastFirst = 0xe0000000;
+			constexpr uint32_t kMulticastLast  = 0xefffffff;
+
+			if (0 != m_group
+			&&  0 == m_interface
+			&&  kMulticastFirst <= _ip
+			&&  kMulticastLast  >= _ip)
+			{
+				Interface interfaces[kMaxInterfaces];
+				const uint32_t num = interfacesGet(m_socket, interfaces, kMaxInterfaces);
+				bool sent    = false;
+				bool network = false;
+
+				for (uint32_t ii = 0; ii < num; ++ii)
+				{
+					network |= !interfaces[ii].loopback;
+				}
+
+				for (uint32_t ii = 0; ii < num; ++ii)
+				{
+					if (network == interfaces[ii].loopback)
+					{
+						continue;
+					}
+
+					in_addr iface;
+					iface.s_addr = htonl(interfaces[ii].ip);
+					::setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&iface, sizeof(iface) );
+					sent |= int(_size) == ::sendto(m_socket, (const char*)_data, int(_size), 0, (const sockaddr*)&addr, sizeof(addr) );
+				}
+
+				if (0 != num)
+				{
+					return sent;
+				}
+			}
+
+			if (UINT32_MAX == _ip)
+			{
+				const int broadcast = 1;
+				const int result = ::setsockopt(m_socket, SOL_SOCKET, SO_BROADCAST, (const char*)&broadcast, sizeof(broadcast) );
+				BX_UNUSED(result);
+			}
+
+			const int bytes = ::sendto(m_socket, (const char*)_data, int(_size), 0, (const sockaddr*)&addr, sizeof(addr) );
+			return int(_size) == bytes;
+		}
+
+		void updateDatagram()
+		{
+			if (0 != m_group
+			&&  0 == m_interface
+			&&  bx::getHPCounter() >= m_joinAt)
+			{
+				m_joinAt = bx::getHPCounter() + bx::getHPFrequency()*kMulticastJoinSeconds;
+				multicastJoinAll(m_socket, m_group);
+			}
+
+			char data[kMaxDatagramSize + 1];
+
+			for (;;)
+			{
+				sockaddr_in from;
+				socklen_t len = sizeof(from);
+				const int bytes = ::recvfrom(m_socket, data, int(sizeof(data) ), 0, (sockaddr*)&from, &len);
+
+				if (0 > bytes)
+				{
+#if BX_PLATFORM_WINDOWS
+					if (WSAEMSGSIZE == getLastError() )
+					{
+						continue;
+					}
+#endif // BX_PLATFORM_WINDOWS
+
+					return;
+				}
+
+				if (kMaxDatagramSize < uint32_t(bytes) )
+				{
+					continue;
+				}
+
+				const uint32_t ip   = ntohl(from.sin_addr.s_addr);
+				const uint16_t port = ntohs(from.sin_port);
+
+				Message* msg = msgAlloc(m_handle, uint16_t(kDatagramHeaderSize + bytes), true);
+				msg->data[0] = MessageId::Datagram;
+				bx::memCopy(&msg->data[1], &ip,   sizeof(ip) );
+				bx::memCopy(&msg->data[5], &port, sizeof(port) );
+				bx::memCopy(&msg->data[kDatagramHeaderSize], data, bytes);
+				ctxPush(msg);
+			}
 		}
 
 		void listenLocal(Handle _handle, const char* _path, bool _raw)
@@ -1005,6 +1339,17 @@ namespace bnet
 
 		void update()
 		{
+			if (INVALID_SOCKET == m_socket)
+			{
+				return;
+			}
+
+			if (m_datagram)
+			{
+				updateDatagram();
+				return;
+			}
+
 			if (m_local)
 			{
 				SOCKET socket = ::accept(m_socket, NULL, NULL);
@@ -1049,6 +1394,10 @@ namespace bnet
 		bool m_raw;
 		bool m_secure;
 		bool m_local;
+		bool m_datagram;
+		uint32_t m_group     = 0;
+		uint32_t m_interface = 0;
+		int64_t  m_joinAt    = 0;
 	};
 
 	typedef FreeList<ListenSocket> ListenSockets;
@@ -1245,17 +1594,17 @@ namespace bnet
 #endif // BNET_CONFIG_TLS
 		}
 
-		Handle listen(uint32_t _ip, uint16_t _port, bool _raw, const char* _cert, const char* _key)
+		Handle listen(uint32_t _ip, uint16_t _port, bool _raw, const char* _cert, const char* _key, bool _peerCert)
 		{
 			ListenSocket* listenSocket = NULL != m_listenSockets ? m_listenSockets->create() : NULL;
 			if (NULL != listenSocket)
 			{
 				Handle handle = { m_listenSockets->getHandle(listenSocket) };
-				listenSocket->listen(handle, _ip, _port, _raw, _cert, _key);
+				listenSocket->listen(handle, _ip, _port, _raw, _cert, _key, _peerCert);
 				return handle;
 			}
 
-			return invalidHandle;
+			return kInvalidHandle;
 		}
 
 		Handle listenLocal(const char* _path, bool _raw)
@@ -1268,7 +1617,31 @@ namespace bnet
 				return handle;
 			}
 
-			return invalidHandle;
+			return kInvalidHandle;
+		}
+
+		Handle listenDatagram(uint32_t _ip, uint16_t _port, uint32_t _group)
+		{
+			ListenSocket* listenSocket = NULL != m_listenSockets ? m_listenSockets->create() : NULL;
+			if (NULL != listenSocket)
+			{
+				Handle handle = { m_listenSockets->getHandle(listenSocket) };
+				listenSocket->listenDatagram(handle, _ip, _port, _group);
+				return handle;
+			}
+
+			return kInvalidHandle;
+		}
+
+		bool sendDatagram(Handle _handle, uint32_t _ip, uint16_t _port, const void* _data, uint16_t _size)
+		{
+			if (NULL == m_listenSockets
+			||  !m_listenSockets->isValid(_handle.idx) )
+			{
+				return false;
+			}
+
+			return m_listenSockets->getFromHandle(_handle.idx)->sendDatagram(_ip, _port, _data, _size);
 		}
 
 		Handle connectLocal(const char* _path, bool _raw)
@@ -1281,7 +1654,7 @@ namespace bnet
 				return handle;
 			}
 
-			return invalidHandle;
+			return kInvalidHandle;
 		}
 
 		void stop(Handle _handle)
@@ -1306,7 +1679,7 @@ namespace bnet
 				if (!connection->accept(handle, _listenHandle, _socket, _ip, _port, _raw, _tlsCtx, _local) )
 				{
 					m_connections->destroy(connection);
-					return invalidHandle;
+					return kInvalidHandle;
 				}
 
 				return handle;
@@ -1314,20 +1687,44 @@ namespace bnet
 
 			::closesocket(_socket);
 
-			return invalidHandle;
+			return kInvalidHandle;
 		}
 
-		Handle connect(uint32_t _ip, uint16_t _port, bool _raw, bool _secure, const char* _hostname)
+		Handle connect(uint32_t _ip, uint16_t _port, bool _raw, bool _secure, const char* _hostname, const char* _cert, const char* _key)
 		{
 			Connection* connection = m_connections->create();
 			if (NULL != connection)
 			{
 				Handle handle = { m_connections->getHandle(connection) };
-				connection->connect(handle, _ip, _port, _raw, _secure?m_tlsCtx:NULL, _hostname);
+
+				TlsContext* tlsCtx = !_secure ? NULL
+					: NULL != _cert ? tlsContextCreate(_cert, _key)
+					: tlsContextAddRef(m_tlsCtx)
+					;
+
+				if (_secure
+				&&  NULL == tlsCtx)
+				{
+					connection->connectFailed(handle, _raw);
+					return handle;
+				}
+
+				connection->connect(handle, _ip, _port, _raw, tlsCtx, _hostname);
+				tlsContextDestroy(tlsCtx);
 				return handle;
 			}
 
-			return invalidHandle;
+			return kInvalidHandle;
+		}
+
+		bool getPeerCertHash(Handle _handle, uint8_t* _outHash)
+		{
+			if (!m_connections->isValid(_handle.idx) )
+			{
+				return false;
+			}
+
+			return m_connections->getFromHandle(_handle.idx)->getPeerCertHash(_outHash);
 		}
 
 		void disconnect(Handle _handle, bool _finish)
@@ -1355,10 +1752,10 @@ namespace bnet
 
 		void notify(Handle _handle, uint64_t _userData)
 		{
-			BX_ASSERT(_handle.idx == invalidHandle.idx // loopback
+			BX_ASSERT(_handle.idx == kInvalidHandle.idx // loopback
 			      || _handle.idx < m_connections->getMaxHandles(), "Invalid handle %d!", _handle.idx);
 
-			if (invalidHandle.idx != _handle.idx)
+			if (kInvalidHandle.idx != _handle.idx)
 			{
 				Message* msg = msgAlloc(_handle, sizeof(_userData), false, Internal::Notify);
 				bx::memCopy(msg->data, &_userData, sizeof(_userData) );
@@ -1377,10 +1774,10 @@ namespace bnet
 
 		void send(Message* _msg)
 		{
-			BX_ASSERT(_msg->handle.idx == invalidHandle.idx // loopback
+			BX_ASSERT(_msg->handle.idx == kInvalidHandle.idx // loopback
 			      || _msg->handle.idx < m_connections->getMaxHandles(), "Invalid handle %d!", _msg->handle.idx);
 
-			if (invalidHandle.idx != _msg->handle.idx)
+			if (kInvalidHandle.idx != _msg->handle.idx)
 			{
 				Connection* connection = m_connections->getFromHandle(_msg->handle.idx);
 				connection->send(_msg);
@@ -1413,7 +1810,7 @@ namespace bnet
 
 			while (NULL != msg)
 			{
-				if (invalidHandle.idx == msg->handle.idx) // loopback
+				if (kInvalidHandle.idx == msg->handle.idx) // loopback
 				{
 					return msg;
 				}
@@ -1635,10 +2032,10 @@ namespace bnet
 		g_allocatorHandle = { bx::kAllocatorHandleDefault };
 	}
 
-	Handle listen(uint32_t _ip, uint16_t _port, bool _raw, const char* _cert, const char* _key)
+	Handle listen(uint32_t _ip, uint16_t _port, bool _raw, const char* _cert, const char* _key, bool _peerCert)
 	{
 		bx::MutexScope lock(s_mutex);
-		const Handle handle = s_ctx.listen(_ip, _port, _raw, _cert, _key);
+		const Handle handle = s_ctx.listen(_ip, _port, _raw, _cert, _key, _peerCert);
 		s_ctx.wake();
 		return handle;
 	}
@@ -1651,6 +2048,20 @@ namespace bnet
 		return handle;
 	}
 
+	Handle listenDatagram(uint32_t _ip, uint16_t _port, uint32_t _group)
+	{
+		bx::MutexScope lock(s_mutex);
+		const Handle handle = s_ctx.listenDatagram(_ip, _port, _group);
+		s_ctx.wake();
+		return handle;
+	}
+
+	bool sendDatagram(Handle _handle, uint32_t _ip, uint16_t _port, const void* _data, uint16_t _size)
+	{
+		bx::MutexScope lock(s_mutex);
+		return s_ctx.sendDatagram(_handle, _ip, _port, _data, _size);
+	}
+
 	void stop(Handle _handle)
 	{
 		bx::MutexScope lock(s_mutex);
@@ -1658,10 +2069,10 @@ namespace bnet
 		s_ctx.wake();
 	}
 
-	Handle connect(uint32_t _ip, uint16_t _port, bool _raw, bool _secure, const char* _hostname)
+	Handle connect(uint32_t _ip, uint16_t _port, bool _raw, bool _secure, const char* _hostname, const char* _cert, const char* _key)
 	{
 		bx::MutexScope lock(s_mutex);
-		const Handle handle = s_ctx.connect(_ip, _port, _raw, _secure, _secure ? _hostname : NULL);
+		const Handle handle = s_ctx.connect(_ip, _port, _raw, _secure, _secure ? _hostname : NULL, _cert, _key);
 		s_ctx.wake();
 		return handle;
 	}
@@ -1679,13 +2090,19 @@ namespace bnet
 		uint32_t ip = toIpv4(_host);
 		if (0 == ip)
 		{
-			return invalidHandle;
+			return kInvalidHandle;
 		}
 
 		bx::MutexScope lock(s_mutex);
-		const Handle handle = s_ctx.connect(ip, _port, _raw, _secure, _secure ? _host : NULL);
+		const Handle handle = s_ctx.connect(ip, _port, _raw, _secure, _secure ? _host : NULL, NULL, NULL);
 		s_ctx.wake();
 		return handle;
+	}
+
+	bool getPeerCertHash(Handle _handle, uint8_t* _outHash)
+	{
+		bx::MutexScope lock(s_mutex);
+		return s_ctx.getPeerCertHash(_handle, _outHash);
 	}
 
 	void disconnect(Handle _handle, bool _finish)

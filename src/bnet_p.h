@@ -17,6 +17,9 @@
 #			define _WIN32_WINNT 0x0600 // WSAPoll
 #		endif
 #		include <ws2tcpip.h>
+#		ifndef SIO_UDP_CONNRESET
+#			define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12) // mstcpip.h's
+#		endif // SIO_UDP_CONNRESET
 #		include <io.h> // _unlink
 #	endif
 #	define socklen_t int32_t
@@ -38,6 +41,10 @@
 #	include <arpa/inet.h> // inet_addr
 #	include <netinet/in.h>
 #	include <netinet/tcp.h>
+#	if !BX_PLATFORM_EMSCRIPTEN
+#		include <ifaddrs.h> // getifaddrs
+#		include <net/if.h>  // IFF_UP
+#	endif // !BX_PLATFORM_EMSCRIPTEN
 	typedef int SOCKET;
 	typedef linger LINGER;
 	typedef hostent HOSTENT;
@@ -78,13 +85,15 @@ namespace bnet
 	struct TlsContext;
 	struct TlsConnection;
 
+	void tlsHashDer(const void* _der, uint32_t _size, uint8_t* _outHash);
+
 #if BNET_CONFIG_TLS
 	/// Create TLS context used by outgoing (client) connections.
-	TlsContext* tlsContextCreate();
+	TlsContext* tlsContextCreate(const char* _cert = NULL, const char* _key = NULL);
 
 	/// Create TLS context used by incoming (server) connections. Both `_cert`
 	/// and `_key` are either inline PEM data, or path to PEM file.
-	TlsContext* tlsServerContextCreate(const char* _cert, const char* _key);
+	TlsContext* tlsServerContextCreate(const char* _cert, const char* _key, bool _peerCert);
 
 	/// Increment TLS context reference count.
 	TlsContext* tlsContextAddRef(TlsContext* _ctx);
@@ -98,15 +107,22 @@ namespace bnet
 	int tlsHandshake(TlsConnection* _tls);
 	int tlsRecv(TlsConnection* _tls, char* _data, int _len);
 	int tlsSend(TlsConnection* _tls, const char* _data, int _len);
+
+	bool tlsPeerCertHash(TlsConnection* _tls, uint8_t* _outHash);
 #else
-	inline TlsContext* tlsContextCreate()
+	inline TlsContext* tlsContextCreate(const char* /*_cert*/ = NULL, const char* /*_key*/ = NULL)
 	{
 		return NULL;
 	}
 
-	inline TlsContext* tlsServerContextCreate(const char* /*_cert*/, const char* /*_key*/)
+	inline TlsContext* tlsServerContextCreate(const char* /*_cert*/, const char* /*_key*/, bool /*_peerCert*/)
 	{
 		return NULL;
+	}
+
+	inline bool tlsPeerCertHash(TlsConnection* /*_tls*/, uint8_t* /*_outHash*/)
+	{
+		return false;
 	}
 
 	inline TlsContext* tlsContextAddRef(TlsContext* /*_ctx*/)
@@ -248,6 +264,14 @@ namespace bnet
 		uint16_t getNumHandles() const
 		{
 			return m_handleAlloc->getNumHandles();
+		}
+
+		bool isValid(uint16_t _handle) const
+		{
+			return true
+				&& _handle < getMaxHandles()
+				&& m_handleAlloc->isValid(_handle)
+				;
 		}
 
 		uint16_t getMaxHandles() const

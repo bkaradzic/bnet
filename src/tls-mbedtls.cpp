@@ -47,6 +47,7 @@ namespace bnet
 		mbedtls_pk_context       m_key;
 		int32_t                  m_refCount;
 		bool                     m_server;
+		bool                     m_peerCert;
 	};
 
 	struct TlsConnection
@@ -145,11 +146,18 @@ namespace bnet
 		bx::deletePtr(_ctx);
 	}
 
-	static TlsContext* tlsContextCreate(bool _server, const char* _cert, const char* _key)
+	static int tlsVerifyAny(void* /*_userData*/, mbedtls_x509_crt* /*_crt*/, int /*_depth*/, uint32_t* _flags)
+	{
+		*_flags = 0;
+		return 0;
+	}
+
+	static TlsContext* tlsContextCreate(bool _server, const char* _cert, const char* _key, bool _peerCert)
 	{
 		TlsContext* ctx = BX_NEW_PTR(g_allocatorBlk, TlsContext);
 		ctx->m_refCount = 1;
 		ctx->m_server   = _server;
+		ctx->m_peerCert = _peerCert;
 
 		mbedtls_entropy_init (&ctx->m_entropy);
 		mbedtls_ctr_drbg_init(&ctx->m_drbg);
@@ -174,10 +182,11 @@ namespace bnet
 			return NULL;
 		}
 
-		mbedtls_ssl_conf_authmode(&ctx->m_conf, MBEDTLS_SSL_VERIFY_NONE);
+		mbedtls_ssl_conf_authmode(&ctx->m_conf, _server && _peerCert ? MBEDTLS_SSL_VERIFY_OPTIONAL : MBEDTLS_SSL_VERIFY_NONE);
+		mbedtls_ssl_conf_verify(&ctx->m_conf, tlsVerifyAny, NULL);
 		mbedtls_ssl_conf_rng(&ctx->m_conf, mbedtls_ctr_drbg_random, &ctx->m_drbg);
 
-		if (_server)
+		if (NULL != _cert)
 		{
 			err = tlsParseCert(&ctx->m_cert, _cert);
 			if (0 != err)
@@ -207,12 +216,17 @@ namespace bnet
 		return ctx;
 	}
 
-	TlsContext* tlsContextCreate()
+	TlsContext* tlsContextCreate(const char* _cert, const char* _key)
 	{
-		return tlsContextCreate(false, NULL, NULL);
+		if ( (NULL == _cert) != (NULL == _key) )
+		{
+			return NULL;
+		}
+
+		return tlsContextCreate(false, _cert, _key, false);
 	}
 
-	TlsContext* tlsServerContextCreate(const char* _cert, const char* _key)
+	TlsContext* tlsServerContextCreate(const char* _cert, const char* _key, bool _peerCert)
 	{
 		if (NULL == _cert
 		||  NULL == _key)
@@ -220,7 +234,7 @@ namespace bnet
 			return NULL;
 		}
 
-		return tlsContextCreate(true, _cert, _key);
+		return tlsContextCreate(true, _cert, _key, _peerCert);
 	}
 
 	TlsContext* tlsContextAddRef(TlsContext* _ctx)
@@ -333,6 +347,25 @@ namespace bnet
 		BX_TRACE("mbedTLS: handshake failed -0x%04x.", -err);
 		_tls->m_state = TlsConnection::Failed;
 		return -1;
+	}
+
+	bool tlsPeerCertHash(TlsConnection* _tls, uint8_t* _outHash)
+	{
+		if (TlsConnection::Established != _tls->m_state)
+		{
+			return false;
+		}
+
+		const mbedtls_x509_crt* cert = mbedtls_ssl_get_peer_cert(&_tls->m_ssl);
+
+		if (NULL == cert
+		||  NULL == cert->raw.p)
+		{
+			return false;
+		}
+
+		tlsHashDer(cert->raw.p, uint32_t(cert->raw.len), _outHash);
+		return true;
 	}
 
 	int tlsRecv(TlsConnection* _tls, char* _data, int _len)
