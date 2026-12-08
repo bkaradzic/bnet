@@ -524,7 +524,12 @@ namespace bnet
 
 		void send(Message* _msg)
 		{
-			BX_ASSERT(m_raw || _msg->data[0] >= MessageId::UserDefined, "Sending message with MessageId below UserDefined is not allowed!");
+			BX_ASSERT(false
+				|| m_raw
+				|| Internal::None != _msg->data[-2]
+				|| _msg->data[0] >= MessageId::UserDefined
+				, "Sending message with MessageId below UserDefined is not allowed!"
+				);
 			if (INVALID_SOCKET != m_socket)
 			{
 				m_outgoing.push(_msg);
