@@ -568,6 +568,8 @@ namespace bnet
 			m_raw = _raw;
 			m_lost = false;
 			m_hasPeerHash = false;
+			m_sent = 0;
+			m_framed = false;
 		}
 
 		void read(bx::WriteRingBuffer& _out, uint32_t _len)
@@ -725,7 +727,7 @@ namespace bnet
 					{
 						for (Message* msg = m_outgoing.peek(); NULL != msg; msg = m_outgoing.peek() )
 						{
-							Internal::Enum id = Internal::Enum(*(msg->data - 2) );
+							Internal::Enum id = m_framed ? Internal::None : Internal::Enum(*(msg->data - 2) );
 							if (Internal::None != id)
 							{
 								*( (uint16_t*)msg->data - 1) = msg->size;
@@ -737,6 +739,7 @@ namespace bnet
 							else
 							{
 								*( (uint16_t*)msg->data - 1) = bx::toLittleEndian(msg->size);
+								m_framed = true;
 								if (!send( (char*)msg->data - 2, msg->size+2) )
 								{
 									return;
@@ -883,46 +886,48 @@ namespace bnet
 
 		bool send(const char* _data, uint32_t _len)
 		{
-			int bytes;
-			uint32_t offset = 0;
-			do
+			while (m_sent < _len)
 			{
+				int bytes;
+				bool tls = false;
+
 #if BNET_CONFIG_TLS
 				if (NULL != m_tls)
 				{
+					tls   = true;
 					bytes = tlsSend(m_tls
-						, &_data[offset]
-						, _len
+						, &_data[m_sent]
+						, _len - m_sent
 						);
 				}
 				else
 #endif // BNET_CONFIG_TLS
 				{
 					bytes = ::send(m_socket
-						, &_data[offset]
-						, _len
+						, &_data[m_sent]
+						, _len - m_sent
 						, 0
 						);
 				}
 
-				if (0 > bytes)
+				if (0 > bytes
+				&&  (tls || !isWouldBlock() ) )
 				{
-					if (-1 == bytes
-					&&  !isWouldBlock() )
-					{
-						BX_TRACE("Disconnect %d - Send failed.", m_handle);
-						disconnect(DisconnectReason::SendFailed);
-						return false;
-					}
-				}
-				else
-				{
-					_len -= bytes;
-					offset += bytes;
+					BX_TRACE("Disconnect %d - Send failed.", m_handle);
+					disconnect(DisconnectReason::SendFailed);
+					return false;
 				}
 
-			} while (0 < _len);
+				if (0 >= bytes)
+				{
+					return false;
+				}
 
+				m_sent += uint32_t(bytes);
+			}
+
+			m_sent = 0;
+			m_framed = false;
 			return true;
 		}
 
@@ -939,6 +944,8 @@ namespace bnet
 #endif // BNET_CONFIG_TLS
 
 		int m_len;
+		uint32_t m_sent;
+		bool m_framed;
 		bool m_raw;
 		bool m_tcpHandshake;
 		bool m_tlsHandshake;
