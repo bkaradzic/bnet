@@ -233,6 +233,11 @@ namespace bnet
 		uint32_t    m_decPos;
 		uint32_t    m_decCap;
 
+		uint8_t*    m_out;
+		uint32_t    m_outLen;
+		uint32_t    m_outPos;
+		uint32_t    m_outPlain;
+
 		char        m_host[256];
 	};
 
@@ -259,6 +264,26 @@ namespace bnet
 			else
 			{
 				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static bool tlsSendOut(TlsConnection* _tls)
+	{
+		while (_tls->m_outPos < _tls->m_outLen)
+		{
+			int bytes = ::send(_tls->m_socket, (const char*)_tls->m_out + _tls->m_outPos, int(_tls->m_outLen - _tls->m_outPos), 0);
+			if (0 < bytes)
+			{
+				_tls->m_outPos += uint32_t(bytes);
+			}
+			else
+			{
+				return 0 > bytes
+					&& tlsWouldBlock()
+					;
 			}
 		}
 
@@ -750,6 +775,10 @@ namespace bnet
 		tls->m_decLen = 0;
 		tls->m_decPos = 0;
 		tls->m_decCap = kTlsBufferSize;
+		tls->m_out      = NULL;
+		tls->m_outLen   = 0;
+		tls->m_outPos   = 0;
+		tls->m_outPlain = 0;
 
 		if (NULL != _hostname)
 		{
@@ -787,6 +816,7 @@ namespace bnet
 
 		bx::freePtr(_tls->m_in);
 		bx::freePtr(_tls->m_dec);
+		bx::freePtr(_tls->m_out);
 
 		TlsContext* ctx = _tls->m_ctx;
 		bx::deletePtr(_tls);
@@ -1197,7 +1227,27 @@ namespace bnet
 		const uint32_t total = uint32_t(_len);
 		uint32_t offset = 0;
 
-		uint8_t* scratch = (uint8_t*)bx::allocPtr(g_allocatorBlk, header + maxMsg + trailer);
+		if (NULL == _tls->m_out)
+		{
+			_tls->m_out = (uint8_t*)bx::allocPtr(g_allocatorBlk, header + maxMsg + trailer);
+		}
+
+		if (_tls->m_outPos < _tls->m_outLen)
+		{
+			BX_ASSERT(_tls->m_outPlain <= total, "Sent again with less than the record it began.");
+
+			if (!tlsSendOut(_tls) )
+			{
+				return -1;
+			}
+
+			if (_tls->m_outPos < _tls->m_outLen)
+			{
+				return 0;
+			}
+
+			offset = _tls->m_outPlain;
+		}
 
 		while (offset < total)
 		{
@@ -1207,18 +1257,19 @@ namespace bnet
 				chunk = maxMsg;
 			}
 
-			bx::memCopy(scratch + header, _data + offset, chunk);
+			uint8_t* out = _tls->m_out;
+			bx::memCopy(out + header, _data + offset, chunk);
 
 			SecBuffer bufs[3];
 			bufs[0].cbBuffer   = header;
 			bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
-			bufs[0].pvBuffer   = scratch;
+			bufs[0].pvBuffer   = out;
 			bufs[1].cbBuffer   = chunk;
 			bufs[1].BufferType = SECBUFFER_DATA;
-			bufs[1].pvBuffer   = scratch + header;
+			bufs[1].pvBuffer   = out + header;
 			bufs[2].cbBuffer   = trailer;
 			bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
-			bufs[2].pvBuffer   = scratch + header + chunk;
+			bufs[2].pvBuffer   = out + header + chunk;
 			SecBufferDesc desc = { SECBUFFER_VERSION, 3, bufs };
 
 			SECURITY_STATUS status = s_sspi->EncryptMessage(&_tls->m_ctxt, 0, &desc, 0);
@@ -1226,21 +1277,26 @@ namespace bnet
 			if (SEC_E_OK != status)
 			{
 				BX_TRACE("SChannel: EncryptMessage failed 0x%08x.", status);
-				bx::freePtr(scratch);
 				return -1;
 			}
 
-			uint32_t encLen = bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer;
-			if (!tlsSendAll(_tls->m_socket, scratch, encLen) )
+			_tls->m_outLen   = bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer;
+			_tls->m_outPos   = 0;
+			_tls->m_outPlain = chunk;
+
+			if (!tlsSendOut(_tls) )
 			{
-				bx::freePtr(scratch);
 				return -1;
+			}
+
+			if (_tls->m_outPos < _tls->m_outLen)
+			{
+				return int(offset);
 			}
 
 			offset += chunk;
 		}
 
-		bx::freePtr(scratch);
 		return int(total);
 	}
 
