@@ -17,4 +17,21 @@
 #	pragma warning(disable : 4701) // potentially uninitialized local variable used
 #endif // defined(_MSC_VER) && !defined(__cplusplus)
 
+#include <stddef.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif // defined(__cplusplus)
+
+void* bnetTlsCalloc(size_t _num, size_t _size);
+void  bnetTlsFree(void* _ptr);
+
+#if defined(__cplusplus)
+} // extern "C"
+#endif // defined(__cplusplus)
+
+#define MBEDTLS_PLATFORM_MEMORY
+#define MBEDTLS_PLATFORM_CALLOC_MACRO bnetTlsCalloc
+#define MBEDTLS_PLATFORM_FREE_MACRO   bnetTlsFree
+
 #endif // BNET_TLS_MBEDTLS_CONFIG_H_HEADER_GUARD

@@ -1198,17 +1198,22 @@ namespace bnet
 					network |= !interfaces[ii].loopback;
 				}
 
-				for (uint32_t ii = 0; ii < num; ++ii)
+				for (uint32_t pass = network ? 0 : 1; pass < 2 && !sent; ++pass)
 				{
-					if (network == interfaces[ii].loopback)
-					{
-						continue;
-					}
+					const bool loopback = 1 == pass;
 
-					in_addr iface;
-					iface.s_addr = htonl(interfaces[ii].ip);
-					::setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&iface, sizeof(iface) );
-					sent |= int(_size) == ::sendto(m_socket, (const char*)_data, int(_size), 0, (const sockaddr*)&addr, sizeof(addr) );
+					for (uint32_t ii = 0; ii < num; ++ii)
+					{
+						if (loopback != interfaces[ii].loopback)
+						{
+							continue;
+						}
+
+						in_addr iface;
+						iface.s_addr = htonl(interfaces[ii].ip);
+						::setsockopt(m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&iface, sizeof(iface) );
+						sent |= int(_size) == ::sendto(m_socket, (const char*)_data, int(_size), 0, (const sockaddr*)&addr, sizeof(addr) );
+					}
 				}
 
 				if (0 != num)
