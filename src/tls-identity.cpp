@@ -12,6 +12,35 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/x509_crt.h>
 
+extern "C" void* bnetTlsCalloc(size_t _num, size_t _size)
+{
+	if (0 != _size
+	&&  _num > SIZE_MAX / _size)
+	{
+		return NULL;
+	}
+
+	bx::AllocatorBlkI* allocator = NULL != bnet::g_allocatorBlk
+		? bnet::g_allocatorBlk
+		: bx::getDefaultAllocatorBlk()
+		;
+
+	const size_t size = _num * _size;
+	void* ptr = bx::allocPtr(allocator, size);
+
+	if (NULL != ptr)
+	{
+		bx::memSet(ptr, 0, size);
+	}
+
+	return ptr;
+}
+
+extern "C" void bnetTlsFree(void* _ptr)
+{
+	bx::freePtr(_ptr);
+}
+
 namespace bnet
 {
 	static constexpr uint32_t kIdentitySerialSize  = 16;
